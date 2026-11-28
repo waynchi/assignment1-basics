@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import ast
 from dataclasses import dataclass
 from collections.abc import Iterable
 from typing import IO, Any, BinaryIO
@@ -547,6 +548,123 @@ def run_load_checkpoint(
     raise NotImplementedError
 
 
+class Tokenizer:
+    def __init__(
+        self,
+        vocab: dict[int, bytes],
+        merges: list[tuple[bytes, bytes]],
+        special_tokens: list[str] | None = None,
+    ):
+        self.vocab = vocab
+        self.inverted_vocab = {v: k for k, v in vocab.items()}
+
+        self.merges = merges
+        self.merge_ranks = {}
+        for rank, pair in enumerate(merges):
+            self.merge_ranks.setdefault(pair, rank)
+        self.special_tokens = special_tokens
+        if self.special_tokens is None:
+            self.special_tokens = []
+
+    @classmethod
+    def from_files(
+        cls,
+        vocab_filepath: str,
+        merges_filepath: str,
+        special_tokens: list[str] | None = None,
+    ):
+        vocab = {}
+        with open(vocab_filepath, "r") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                try:
+                    number_str, raw_bytes_str = line.split("\t")
+                except:
+                    continue
+                try:
+                    vocab[int(number_str)] = ast.literal_eval(raw_bytes_str)
+                except:
+                    breakpoint()
+
+        merges = []
+        with open(merges_filepath, "r") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                try:
+                    _, raw_bytes_str = line.split("\t")
+                    # TODO make sure no " + " in text itself
+                    byte1_str, byte2_str = raw_bytes_str.split(" + ", maxsplit=1)
+                    byte1 = ast.literal_eval(byte1_str)
+                    byte2 = ast.literal_eval(byte2_str)
+                except:
+                    continue
+                merges.append((byte1, byte2))
+
+        return Tokenizer(vocab, merges, special_tokens)
+
+    def encode(self, text: str) -> list[int]:
+        # pretokenize
+        tokens = []
+        start_idx = 0
+        next_idx = -1
+        chunks = []
+        while start_idx < len(text):
+            lowest_next_idx = len(text)
+            lowest_special_token = ""
+            for special_token in self.special_tokens:
+                next_idx = text.find(special_token, start_idx)
+                if next_idx != -1 and next_idx <= lowest_next_idx:
+                    if next_idx == lowest_next_idx:
+                        if len(lowest_special_token) > len(special_token):
+                            continue
+                    lowest_next_idx = next_idx
+                    lowest_special_token = special_token
+
+            if lowest_next_idx != -1 and lowest_next_idx != len(text):
+                chunks.append(text[start_idx:lowest_next_idx])
+                chunks.append(lowest_special_token)
+                start_idx = lowest_next_idx + len(lowest_special_token)
+            else:
+                # no special token, do one last encode and move on
+                chunks.append(text[start_idx:])
+                break
+
+        for chunk in chunks:
+            if chunk in self.special_tokens:
+                tokens.append(chunk.encode("utf-8"))
+                continue
+            for match in pretokenize(chunk):
+                token_bytes = match.group().encode("utf-8")
+                pieces = [token_bytes[i : i + 1] for i in range(len(token_bytes))]
+
+                while len(pieces) > 1:
+                    best_index = None
+                    best_rank = None
+                    for i in range(len(pieces) - 1):
+                        rank = self.merge_ranks.get((pieces[i], pieces[i + 1]))
+                        if rank is not None and (best_rank is None or rank < best_rank):
+                            best_index = i
+                            best_rank = rank
+
+                    if best_index is None:
+                        break
+                    merged = pieces[best_index] + pieces[best_index + 1]
+                    pieces[best_index : best_index + 2] = [merged]
+
+                tokens.extend(pieces)
+
+        return [self.inverted_vocab[token] for token in tokens]
+
+    def encode_iterable(self, iterable: Iterable[str]):
+        for iter in iterable:
+            encoded_tokens = self.encode(iter)
+            for encoded_token in encoded_tokens:
+                yield encoded_token
+
+    def decode(self, ids: list[int]):
+        return b"".join([self.vocab[i] for i in ids]).decode("utf-8", errors="replace")
+
+
 def get_tokenizer(
     vocab: dict[int, bytes],
     merges: list[tuple[bytes, bytes]],
@@ -567,7 +685,8 @@ def get_tokenizer(
     Returns:
         A BPE tokenizer that uses the provided vocab, merges, and special tokens.
     """
-    raise NotImplementedError
+    tokenizer = Tokenizer(vocab, merges, special_tokens)
+    return tokenizer
 
 
 def process_chunk(start, end, input_path, special_tokens):
@@ -661,7 +780,7 @@ def run_train_bpe(
 
 @dataclass
 class Node:
-    value: tuple[bytes]
+    value: tuple[bytes, bytes]
     freq: int = 0
     prev: Node = None
     next: Node = None
@@ -817,3 +936,10 @@ PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s
 
 def pretokenize(input_str: str):
     return re.finditer(PAT, input_str)
+
+
+# tokenizer = Tokenizer.from_files("ts_vocab.txt", "ts_merges.txt", ["<|end_of_text|>"])
+# tokenizer.encode("humanity arrived from a great big gaseous hillloooo star.")
+# tokenizer.encode("I ate a cat")
+# tokenizer.encode("Hello")
+# tokenizer.encode("humanity")
