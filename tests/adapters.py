@@ -8,6 +8,7 @@ from typing import IO, Any, BinaryIO
 from cs336_basics.pretokenization_example import find_chunk_boundaries
 import heapq
 from multiprocessing import Pool
+from scripts.linear import Linear
 
 import numpy.typing as npt
 import torch
@@ -36,7 +37,9 @@ def run_linear(
         Float[Tensor, "... d_out"]: The transformed output of your linear module.
     """
 
-    raise NotImplementedError
+    linear = Linear(d_in, d_out)
+    linear.load_state_dict({"weight": weights})
+    return linear.forward(in_features)
 
 
 def run_embedding(
