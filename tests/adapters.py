@@ -15,6 +15,8 @@ from scripts.transformer import (
     SwiGLU,
     RoPE,
     MultiHeadAttention,
+    TransformerBlock,
+    Transformer,
     softmax,
     scaled_dot_product_attention,
 )
@@ -70,7 +72,7 @@ def run_embedding(
         Float[Tensor, "... d_model"]: Batch of embeddings returned by your Embedding layer.
     """
 
-    emb = Embedding(vocab_size, d_model, dtype=torch.float32)
+    emb = Embedding(vocab_size, d_model)
     emb.load_state_dict({"weight": weights})
     return emb.forward(token_ids=token_ids)
 
@@ -210,10 +212,10 @@ def run_multihead_self_attention_with_rope(
     multihead_attention = MultiHeadAttention(d_model, num_heads, theta, max_seq_len)
     multihead_attention.load_state_dict(
         {
-            "q.weight": q_proj_weight,
-            "k.weight": k_proj_weight,
-            "v.weight": v_proj_weight,
-            "o.weight": o_proj_weight,
+            "q_proj.weight": q_proj_weight,
+            "k_proj.weight": k_proj_weight,
+            "v_proj.weight": v_proj_weight,
+            "o_proj.weight": o_proj_weight,
         }
     )
     return multihead_attention.forward(in_features, token_positions)
@@ -312,7 +314,10 @@ def run_transformer_block(
         Float[Tensor, "batch sequence_length d_model"] Tensor with the output of
         running the Transformer block on the input features while using RoPE.
     """
-    raise NotImplementedError
+
+    transformer_block = TransformerBlock(d_model, num_heads, d_ff, theta, max_seq_len)
+    transformer_block.load_state_dict(weights)
+    return transformer_block.forward(in_features)
 
 
 def run_transformer_lm(
@@ -394,7 +399,11 @@ def run_transformer_lm(
         Float[Tensor, "batch_size sequence_length vocab_size"]: Tensor with the predicted unnormalized
         next-word distribution for each token.
     """
-    raise NotImplementedError
+    transformer = Transformer(
+        d_model, num_heads, d_ff, rope_theta, vocab_size, context_length, num_layers
+    )
+    transformer.load_state_dict(weights)
+    return transformer(in_indices)
 
 
 def run_rmsnorm(

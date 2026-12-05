@@ -38,21 +38,10 @@ class Embedding(torch.nn.Module):
         self.weight = torch.nn.Parameter(
             torch.randn(num_embeddings, embedding_dim).to(dtype=dtype, device=device)
         )
-        torch.nn.init.trunc_normal_(self.weight, 0, 1, -3, 3).to(dtype=dtype)
+        torch.nn.init.trunc_normal_(self.weight, 0, 1, -3, 3)
 
     def forward(self, token_ids: torch.Tensor):
-
-        # convert to one-hot
-        one_hot = F.one_hot(token_ids, self.num_embeddings).to(
-            dtype=self.dtype, device=self.device
-        )
-        # one hot is batch_size n_tokens vocab_size
-
-        return einsum(
-            self.weight,
-            one_hot,
-            "vocab_size emb_dim, ... n_tokens vocab_size -> ... n_tokens emb_dim",
-        )
+        return self.weight[token_ids]
 
 
 class RMSNorm(torch.nn.Module):
@@ -196,10 +185,10 @@ class MultiHeadAttention(torch.nn.Module):
         d_v = d_k
 
         # number of heads * d_k x d_model
-        self.q = Linear(d_model, num_heads * d_k, device=device, dtype=dtype)
-        self.k = Linear(d_model, num_heads * d_k, device=device, dtype=dtype)
-        self.v = Linear(d_model, num_heads * d_v, device=device, dtype=dtype)
-        self.o = Linear(num_heads * d_v, d_model, device=device, dtype=dtype)
+        self.q_proj = Linear(d_model, num_heads * d_k, device=device, dtype=dtype)
+        self.k_proj = Linear(d_model, num_heads * d_k, device=device, dtype=dtype)
+        self.v_proj = Linear(d_model, num_heads * d_v, device=device, dtype=dtype)
+        self.output_proj = Linear(num_heads * d_v, d_model, device=device, dtype=dtype)
         self.rope = RoPE(theta, d_k, max_seq_len)
 
     def forward(self, x: torch.Tensor, token_positions: torch.Tensor):
@@ -208,7 +197,7 @@ class MultiHeadAttention(torch.nn.Module):
         attn = scaled_dot_product_attention(
             self.rope(
                 rearrange(
-                    self.q.forward(x),
+                    self.q_proj.forward(x),
                     "... seq_len (num_heads d_k) -> ... num_heads seq_len d_k",
                     num_heads=self.num_heads,
                 ),
@@ -216,19 +205,96 @@ class MultiHeadAttention(torch.nn.Module):
             ),
             self.rope(
                 rearrange(
-                    self.k.forward(x),
+                    self.k_proj.forward(x),
                     "... seq_len (num_heads d_k) -> ... num_heads seq_len d_k",
                     num_heads=self.num_heads,
                 ),
                 token_positions,
             ),
             rearrange(
-                self.v.forward(x),
+                self.v_proj.forward(x),
                 "... seq_len (num_heads d_v) -> ... num_heads seq_len d_v",
                 num_heads=self.num_heads,
             ),
             mask,
         )
-        return self.o.forward(
+        return self.output_proj.forward(
             rearrange(attn, "... num_heads seq_len d_v -> ... seq_len (num_heads d_v)")
         )
+
+
+class TransformerBlock(torch.nn.Module):
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        d_ff: int,
+        theta: int,
+        max_seq_len: int,
+        device=None,
+        dtype=None,
+    ):
+        super().__init__()
+        self.ln1 = RMSNorm(d_model, device=device, dtype=dtype)
+        self.ln2 = RMSNorm(d_model, device=device, dtype=dtype)
+        self.attn = MultiHeadAttention(
+            d_model, num_heads, theta, max_seq_len, device=device, dtype=dtype
+        )
+        self.ffn = SwiGLU(d_ff, d_model, device=device, dtype=dtype)
+
+    def forward(self, x: torch.Tensor):
+        result = self.ln1.forward(x)
+        token_positions = torch.arange(x.shape[-2]).expand(x.shape[:-1])
+        result = x + self.attn.forward(result, token_positions)
+        mid_result = result
+        result = self.ln2.forward(result)
+        result = mid_result + self.ffn.forward(result)
+        return result
+
+
+class Transformer(torch.nn.Module):
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        d_ff: int,
+        theta: int,
+        vocab_size: int,
+        context_length: int,
+        num_layers: int,
+        device=None,
+        dtype=None,
+    ):
+        super().__init__()
+        # Embed
+        self.token_embeddings = Embedding(
+            vocab_size, d_model, device=device, dtype=dtype
+        )
+        # Transformer Block
+        self.layers = torch.nn.ModuleList(
+            [
+                TransformerBlock(
+                    d_model,
+                    num_heads,
+                    d_ff,
+                    theta,
+                    context_length,
+                    device=device,
+                    dtype=dtype,
+                )
+                for _ in range(num_layers)
+            ]
+        )
+        # RMS Norm
+        self.ln_final = RMSNorm(d_model, device=device, dtype=dtype)
+        # Linear
+        self.lm_head = Linear(d_model, vocab_size, device=device, dtype=dtype)
+
+    def forward(self, x: torch.Tensor):
+        result = self.token_embeddings.forward(x)
+        for layer in self.layers:
+            result = layer.forward(result)
+
+        result = self.ln_final(result)
+        result = self.lm_head(result)
+        return result
